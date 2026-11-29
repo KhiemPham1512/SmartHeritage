@@ -464,15 +464,6 @@ fun HomeScreen(
                         fontFamily = FontFamily.Serif,
                         fontWeight = FontWeight.Bold
                     )
-
-                    Text(
-                        text = strings.seeAll,
-                        color = HomeOrange,
-                        fontSize = 11.sp,
-                        modifier = Modifier.clickable {
-                            displayArtifacts.firstOrNull()?.let { onDetail(it.artifactId) }
-                        }
-                    )
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
