@@ -290,5 +290,5 @@ Quy trình nhóm: mỗi việc một nhánh `feature/<việc>` tách từ `devel
 | **Phạm Gia Khiêm** (TV1, Leader) | CSDL, Backend, khung Web | `database/`, `backend/`, `admin-web/src/App.tsx`, `api.ts`, W1, W2, tích hợp và triển khai |
 | **Nguyễn Tuấn Khang** (TV2) | App Android | `mobile/` — 10 màn hình, quét BLE, audio, lưu đệm |
 | **Minh Tâm** (TV3) | Web Admin W3, W4 | `W3_Artifacts.tsx`, `W4_ArtifactForm.tsx` |
-| **Thành viên 4** (TV4) | Web Admin W5, W6 | `W5_Beacons.tsx`, `W6_FloorMap.tsx` |
-| **Thành viên 5** (TV5) | Web Admin W7, W8, Figma | `W7_Feedbacks.tsx`, `W8_Users.tsx`, thiết kế Figma và dữ liệu mẫu |
+| **Trần Huỳnh Duy** (TV4) | Web Admin W5, W6 | `W5_Beacons.tsx`, `W6_FloorMap.tsx` |
+| **Phạm Ngọc Tâm** (TV5) | Web Admin W7, W8, Figma | `W7_Feedbacks.tsx`, `W8_Users.tsx`, thiết kế Figma và dữ liệu mẫu |
