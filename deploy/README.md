@@ -10,7 +10,7 @@ Hệ thống gồm **SQL Server** + **backend FastAPI** (đồng thời phục v
 
 ## A. Chạy trên laptop (mạng Wi-Fi nội bộ)
 
-Điều kiện: đã cài SQL Server, đã chạy `database/init_schema.sql`, đã có `backend\.venv` và `backend\.env` (README mục 9).
+Điều kiện: đã cài SQL Server, đã chạy `database/init_schema.sql`, đã có `backend\.venv` và `backend\.env` (README gốc, mục 6).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File deploy\windows\run-production.ps1 -OpenFirewall   # -OpenFirewall cần quyền Administrator
