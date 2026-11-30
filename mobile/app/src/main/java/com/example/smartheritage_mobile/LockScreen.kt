@@ -25,7 +25,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.smartheritage_mobile.config.getAppStrings
+import com.example.smartheritage_mobile.config.ServerAddress
 import com.example.smartheritage_mobile.data.local.LocalArtifactCache
+import com.example.smartheritage_mobile.data.local.Session
+import com.example.smartheritage_mobile.data.repository.ArtifactRepository
+import com.example.smartheritage_mobile.model.errorDetail
+import kotlinx.coroutines.launch
 
 private val LoginBackground = Color(0xFFFAF8F6)
 private val LoginOrange = Color(0xFFB95008)
@@ -37,8 +42,7 @@ private val LoginBorder = Color(0xFFE8E5E1)
 fun LoginScreen(
     onLoginSuccess: () -> Unit,
     onRegister: () -> Unit,
-    onGuest: () -> Unit,
-    onBeaconStation: () -> Unit = {}
+    onGuest: () -> Unit
 ) {
     val context = LocalContext.current
     val cache = remember { LocalArtifactCache.getInstance(context) }
@@ -49,6 +53,18 @@ fun LoginScreen(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var showServerDialog by remember { mutableStateOf(false) }
+    var serverShown by remember { mutableStateOf(Session.serverAddress) }
+    val repository = remember { ArtifactRepository() }
+    val scope = rememberCoroutineScope()
+
+    if (showServerDialog) {
+        ServerSettingsDialog(strings = strings, onDismiss = {
+            showServerDialog = false
+            serverShown = Session.serverAddress
+        })
+    }
 
     Column(
         modifier = Modifier
@@ -224,9 +240,29 @@ fun LoginScreen(
                         .matcher(email).matches()) {
                     errorMessage = if (strings.isEn) "Invalid email address." else "Địa chỉ email không hợp lệ."
                 } else {
-                    onLoginSuccess()
+                    loading = true
+                    scope.launch {
+                        try {
+                            val res = repository.login(email.trim(), password)
+                            val body = res.body()
+                            if (res.isSuccessful && body != null) {
+                                Session.saveLogin(body)
+                                val preferred = body.user.preferred_lang?.lowercase()
+                                cache.setPreferredLanguage(if (preferred != null && preferred in Session.enabledLanguages) preferred else "vi")
+                                onLoginSuccess()
+                            } else {
+                                errorMessage = res.errorDetail()
+                                    ?: if (strings.isEn) "Sign-in failed (${res.code()})." else "Đăng nhập thất bại (${res.code()})."
+                            }
+                        } catch (e: Exception) {
+                            errorMessage = strings.networkError
+                        } finally {
+                            loading = false
+                        }
+                    }
                 }
             },
+            enabled = !loading,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(46.dp),
@@ -236,7 +272,7 @@ fun LoginScreen(
             )
         ) {
             Text(
-                strings.loginBtn,
+                if (loading) "..." else strings.loginBtn,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -311,34 +347,16 @@ fun LoginScreen(
             color = LoginGray
         )
 
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(18.dp))
 
-        // Nút mở nhanh chế độ Phát sóng iBeacon (1 chạm biến điện thoại thành máy phát cho demo nhiều máy)
-        OutlinedButton(
-            onClick = onBeaconStation,
+        Text(
+            text = strings.serverLabel + ": " + (ServerAddress.normalize(serverShown) ?: strings.serverAuto),
+            fontSize = 11.sp,
+            color = LoginGray,
             modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp),
-            shape = RoundedCornerShape(10.dp),
-            colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = Color(0xFFFFF5EA),
-                contentColor = LoginOrange
-            ),
-            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFFD8B8))
-        ) {
-            Icon(
-                painter = painterResource(id = R.drawable.ic_antenna),
-                contentDescription = null,
-                tint = LoginOrange,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = strings.beaconStationShortcut,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
+                .clickable { showServerDialog = true }
+                .padding(8.dp)
+        )
 
         Spacer(modifier = Modifier.height(16.dp))
     }

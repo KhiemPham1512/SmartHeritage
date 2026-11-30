@@ -6,10 +6,8 @@ import android.os.Build
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,10 +33,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil3.compose.AsyncImage
 import com.example.smartheritage_mobile.config.BeaconConfig
+import com.example.smartheritage_mobile.config.TriggerPolicy
 import com.example.smartheritage_mobile.config.getAppStrings
 import com.example.smartheritage_mobile.config.resolveArtifactDrawableRes
 import com.example.smartheritage_mobile.config.resolveArtifactImageModel
 import com.example.smartheritage_mobile.data.local.LocalArtifactCache
+import com.example.smartheritage_mobile.data.local.Session
+import com.example.smartheritage_mobile.config.LanguageCycle
 import com.example.smartheritage_mobile.data.repository.ArtifactRepository
 import com.example.smartheritage_mobile.model.Artifact
 import com.example.smartheritage_mobile.model.ResolvedBeaconResponse
@@ -73,7 +74,7 @@ fun HomeScreen(
     val localCache = remember { LocalArtifactCache.getInstance(context) }
 
     var apiLanguage by remember { mutableStateOf(localCache.getPreferredLanguage()) }
-    val selectedLanguage = if (apiLanguage == "en") "EN / VI" else "VI / EN"
+    val selectedLanguage = "${apiLanguage.uppercase()} / ${Session.nextLanguage(apiLanguage).uppercase()}"
     val strings = remember(apiLanguage) { getAppStrings(apiLanguage) }
 
     // Danh sách hiện vật lấy từ API
@@ -81,7 +82,7 @@ fun HomeScreen(
 
     // Danh sách 5 hiện vật mẫu song ngữ mặc định (BC-001 đến BC-005)
     val defaultSeedArtifacts = remember(apiLanguage) {
-        val isEn = apiLanguage == "en"
+        val isEn = LanguageCycle.isEnglishUi(apiLanguage)
         LocalArtifactCache.defaultSeeds.take(5).map { seed ->
             Artifact(
                 artifactId = seed.artifactId,
@@ -148,6 +149,8 @@ fun HomeScreen(
 
     // --- 2. TRẠNG THÁI IBEACON DETECTED & COOLDOWN MAP (M4) ---
     val cooldownMap = remember { mutableStateMapOf<Int, Long>() }
+    val radiusMap = remember { mutableMapOf<Int, Double>() } // minor → bán kính kích hoạt do Admin đặt (W5)
+    val blockedUntil = remember { mutableMapOf<Int, Long>() } // minor → thời điểm được hỏi server lại (không gọi mỗi giây)
     var detectedArtifact by remember { mutableStateOf<ResolvedBeaconResponse?>(null) }
     var showDetectedBottomSheet by remember { mutableStateOf(false) }
     var isLoadingBeacon by remember { mutableStateOf(false) }
@@ -155,14 +158,15 @@ fun HomeScreen(
 
     // --- 3. HÀM TRUNG TÂM XỬ LÝ TÍN HIỆU IBEACON (DÙNG CHO BLE THẬT & SIMULATOR 1 MÁY) ---
     fun processDetectedSignal(uuid: String, major: Int, minor: Int, distance: Double) {
-        // Kiểm tra UUID và Khoảng cách <= 2.0m
-        if (!uuid.equals(BeaconConfig.GROUP_UUID, ignoreCase = true) || distance > BeaconConfig.MAX_DISTANCE_METERS) {
-            Log.d("BeaconProcess", "Bỏ qua iBeacon minor=$minor do khoảng cách ${distance}m > ${BeaconConfig.MAX_DISTANCE_METERS}m hoặc sai UUID")
+        // Kiểm tra UUID và khoảng cách so với bán kính của chính beacon này (chưa biết → quét tối đa 5 m)
+        if (!uuid.equals(BeaconConfig.GROUP_UUID, ignoreCase = true) || !TriggerPolicy.isCandidate(distance, radiusMap[minor])) {
+            Log.d("BeaconProcess", "Bỏ qua iBeacon minor=$minor do khoảng cách ${distance}m > ${radiusMap[minor] ?: BeaconConfig.SCAN_MAX_DISTANCE_METERS}m hoặc sai UUID")
             return
         }
 
         // Kiểm tra điều kiện Cooldown 5 phút (300,000 ms)
         val now = System.currentTimeMillis()
+        if ((blockedUntil[minor] ?: 0L) > now) return
         val lastTriggered = cooldownMap[minor]
         if (lastTriggered != null && (now - lastTriggered) <= BeaconConfig.COOLDOWN_MS) {
             val remainSec = (BeaconConfig.COOLDOWN_MS - (now - lastTriggered)) / 1000
@@ -180,6 +184,14 @@ fun HomeScreen(
                 val response = repository.resolveBeacon(major = major, minor = minor, lang = apiLanguage)
                 if (response.isSuccessful && response.body() != null) {
                     val resolvedBody = response.body()!!
+                    val radius = TriggerPolicy.radiusFor(resolvedBody.trigger_distance)
+                    radiusMap[minor] = radius
+                    if (distance > radius) {
+                        // Vừa biết bán kính của beacon này: khách chưa đứng đủ gần → chưa bật popup
+                        cooldownMap.remove(minor)
+                        Log.d("BeaconProcess", "minor=$minor ở ${distance}m, ngoài bán kính ${radius}m")
+                        return@launch
+                    }
                     detectedArtifact = resolvedBody
                     // Lưu ngay hiện vật vừa quét vào bảng CachedArtifact để xem ngoài vùng sóng (M5)
                     localCache.saveFromResolvedBeacon(resolvedBody)
@@ -187,24 +199,21 @@ fun HomeScreen(
                     scanErrorMessage = null
                     Log.d("BeaconProcess", "Kích hoạt & lưu cache thành công hiện vật minor=$minor: ${resolvedBody.name}")
                 } else {
-                    // HTTP 404 (VD: Beacon LOW_BATTERY/LOST_SIGNAL 103, 104) hoặc không tìm thấy:
+                    // HTTP 404 (VD: Beacon LOST_SIGNAL 104) hoặc không tìm thấy:
                     cooldownMap.remove(minor)
+                    blockedUntil[minor] = System.currentTimeMillis() + TriggerPolicy.RETRY_AFTER_NOT_FOUND_MS
                     scanErrorMessage = "iBeacon (minor=$minor) không khả dụng hoặc chưa được kích hoạt (${response.code()})"
                     Log.e("BeaconProcess", scanErrorMessage!!)
                 }
             } catch (e: Exception) {
                 cooldownMap.remove(minor)
+                blockedUntil[minor] = System.currentTimeMillis() + TriggerPolicy.RETRY_AFTER_ERROR_MS
                 scanErrorMessage = "Lỗi kết nối máy chủ resolve iBeacon: ${e.message}"
                 Log.e("BeaconProcess", "Lỗi resolve minor=$minor", e)
             } finally {
                 isLoadingBeacon = false
             }
         }
-    }
-
-    fun resetCooldown() {
-        cooldownMap.clear()
-        scanErrorMessage = "Đã xóa bộ nhớ Cooldown (bạn có thể test lại ngay)"
     }
 
     // --- 4. BỘ QUÉT TÍN HIỆU BLE IBEACON THẬT (ALTBEACON) ---
@@ -229,7 +238,7 @@ fun HomeScreen(
             val validBeacons = beacons.filter { beacon ->
                 beacon.id1 != null &&
                         beacon.id1.toString().equals(BeaconConfig.GROUP_UUID, ignoreCase = true) &&
-                        beacon.distance <= BeaconConfig.MAX_DISTANCE_METERS
+                        TriggerPolicy.isCandidate(beacon.distance, beacon.id3?.toInt()?.let { radiusMap[it] })
             }
 
             val closestBeacon = validBeacons.minByOrNull { it.distance }
@@ -317,7 +326,7 @@ fun HomeScreen(
                         .background(Color.White, RoundedCornerShape(8.dp))
                         .border(1.dp, HomeBorder, RoundedCornerShape(8.dp))
                         .clickable {
-                            val nextLang = if (apiLanguage == "vi") "en" else "vi"
+                            val nextLang = Session.nextLanguage(apiLanguage)
                             apiLanguage = nextLang
                             localCache.setPreferredLanguage(nextLang)
                         }
@@ -335,16 +344,6 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
-                // CHẾ ĐỘ TEST IBEACON TRÊN 1 ĐIỆN THOẠI (1-DEVICE SIMULATOR PANEL)
-                SinglePhoneBeaconTestBar(
-                    onTriggerSignal = { minor, distance ->
-                        processDetectedSignal(BeaconConfig.GROUP_UUID, BeaconConfig.DEFAULT_MAJOR, minor, distance)
-                    },
-                    onResetCooldown = {
-                        resetCooldown()
-                    }
-                )
-
                 // CHỈ BÁO TRẠNG THÁI SCAN LỖI / LOADING BEACON
                 if (scanErrorMessage != null) {
                     Surface(
@@ -465,15 +464,6 @@ fun HomeScreen(
                         fontFamily = FontFamily.Serif,
                         fontWeight = FontWeight.Bold
                     )
-
-                    Text(
-                        text = strings.seeAll,
-                        color = HomeOrange,
-                        fontSize = 11.sp,
-                        modifier = Modifier.clickable {
-                            displayArtifacts.firstOrNull()?.let { onDetail(it.artifactId) }
-                        }
-                    )
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -531,126 +521,6 @@ fun HomeScreen(
                         onDetail(detectedArtifact!!.artifact_id)
                     }
                 )
-            }
-        }
-    }
-}
-
-// --- BAR CÔNG CỤ TEST IBEACON TRÊN 1 ĐIỆN THOẠI ---
-@Composable
-private fun SinglePhoneBeaconTestBar(
-    onTriggerSignal: (minor: Int, distance: Double) -> Unit,
-    onResetCooldown: () -> Unit
-) {
-    var isExpanded by remember { mutableStateOf(false) }
-    var selectedDistance by remember { mutableStateOf(1.2) } // Mặc định 1.2m (Đứng gần <= 2.0m)
-
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp),
-        shape = RoundedCornerShape(10.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFFF0F4F8)),
-        border = BorderStroke(1.dp, Color(0xFFD0D7DE))
-    ) {
-        Column(modifier = Modifier.padding(8.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { isExpanded = !isExpanded },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "🧪 Test iBeacon (1 Máy)",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = HomeText,
-                    modifier = Modifier.weight(1f)
-                )
-
-                Text(
-                    text = if (isExpanded) "Thu gọn ▲" else "Mở rộng ▼",
-                    fontSize = 9.sp,
-                    color = HomeOrange,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            AnimatedVisibility(visible = isExpanded) {
-                Column(modifier = Modifier.padding(top = 8.dp)) {
-                    // Chọn khoảng cách giả lập
-                    Text(
-                        text = "KHOẢNG CÁCH GIẢ LẬP:",
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = HomeGray
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = selectedDistance == 1.2,
-                            onClick = { selectedDistance = 1.2 },
-                            label = { Text("Đứng gần (1.2m - Bật Popup)", fontSize = 9.sp) }
-                        )
-                        FilterChip(
-                            selected = selectedDistance == 3.5,
-                            onClick = { selectedDistance = 3.5 },
-                            label = { Text("Đứng xa (3.5m - Bỏ qua)", fontSize = 9.sp) }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Text(
-                        text = "BẤM VÀO MINOR ĐỂ GIẢ LẬP KÍCH HOẠT:",
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = HomeGray
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        BeaconConfig.TEST_MINORS.forEach { minor ->
-                            Button(
-                                onClick = { onTriggerSignal(minor, selectedDistance) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp),
-                                contentPadding = PaddingValues(2.dp),
-                                shape = RoundedCornerShape(6.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = HomeOrange)
-                            ) {
-                                Text(
-                                    text = "$minor",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    OutlinedButton(
-                        onClick = onResetCooldown,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(32.dp),
-                        shape = RoundedCornerShape(6.dp),
-                        contentPadding = PaddingValues(0.dp)
-                    ) {
-                        Text(
-                            text = "🔄 Xóa bộ nhớ Cooldown (Test lại)",
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
             }
         }
     }

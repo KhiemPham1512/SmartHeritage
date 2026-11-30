@@ -77,3 +77,12 @@ Desktop.ini
 *.mdf
 *.ldf
 *.log
+# Chi giu o may local, khong dua len repo (Claude Code + tai lieu rieng)
+.claude/
+CLAUDE.md
+docs/
+.codegraph/
+beacon-sim/.gradle/
+beacon-sim/build/
+beacon-sim/app/build/
+beacon-sim/local.properties

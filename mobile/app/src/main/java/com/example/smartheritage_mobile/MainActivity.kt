@@ -13,6 +13,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -22,19 +23,37 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.smartheritage_mobile.data.local.LocalArtifactCache
+import com.example.smartheritage_mobile.data.local.Session
+import com.example.smartheritage_mobile.data.repository.ArtifactRepository
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Session.init(applicationContext)
 
         setContent {
             MaterialTheme {
                 val navController = rememberNavController()
 
+                // Đồng bộ ngôn ngữ Admin đang bật (W8); ngôn ngữ đang chọn bị tắt thì quay về tiếng Việt
+                LaunchedEffect(Unit) {
+                    try {
+                        ArtifactRepository().refreshLanguages()
+                        val cache = LocalArtifactCache.getInstance(applicationContext)
+                        if (cache.getPreferredLanguage() !in Session.enabledLanguages) {
+                            cache.setPreferredLanguage("vi")
+                            recreate() // các màn đã đọc ngôn ngữ cũ lúc khởi động → dựng lại để áp dụng ngay (tiếng Việt luôn bật nên không lặp)
+                        }
+                    } catch (e: Exception) {
+                        // Không có mạng: dùng danh sách đã lưu
+                    }
+                }
+
                 NavHost(
                     navController = navController,
-                    startDestination = "language"
+                    startDestination = if (Session.isLoggedIn) "home" else "language"
                 ) {
                     composable("language") {
                         WelcomeScreen(
@@ -48,7 +67,7 @@ class MainActivity : ComponentActivity() {
                     composable("auth") {
                         LoginScreen(
                             onLoginSuccess = {
-                                navController.navigate("profile") {
+                                navController.navigate("home") {
                                     popUpTo("auth") { inclusive = true }
                                 }
                             },
@@ -57,9 +76,6 @@ class MainActivity : ComponentActivity() {
                             },
                             onGuest = {
                                 navController.navigate("home")
-                            },
-                            onBeaconStation = {
-                                navController.navigate("beacon_simulator")
                             }
                         )
                     }
@@ -68,7 +84,7 @@ class MainActivity : ComponentActivity() {
                     composable("register"){
                         CreateAccountScreen(
                             onRegisterSuccess = {
-                                navController.navigate("profile") {
+                                navController.navigate("home") {
                                     popUpTo("auth") {
                                         inclusive = true
                                     }
@@ -160,9 +176,7 @@ class MainActivity : ComponentActivity() {
                         ProfileScreen(
                             onLogout = {
                                 navController.navigate("auth") {
-                                    popUpTo("profile") {
-                                        inclusive = true
-                                    }
+                                    popUpTo(navController.graph.id) { inclusive = true }
                                 }
                             },
                             onHome = {
@@ -177,18 +191,6 @@ class MainActivity : ComponentActivity() {
                             },
                             onFavorites = {
                                 navController.navigate("favorites")
-                            },
-                            onSimulator = {
-                                navController.navigate("beacon_simulator")
-                            }
-                        )
-                    }
-
-                    // Màn hình giả lập iBeacon (Test / Demo M3/M4 & M8)
-                    composable("beacon_simulator") {
-                        BeaconSimulatorScreen(
-                            onBack = {
-                                navController.popBackStack()
                             }
                         )
                     }

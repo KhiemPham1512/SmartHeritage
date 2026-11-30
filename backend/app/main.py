@@ -7,7 +7,27 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import get_db, DRIVER, DB_SERVER, DB_NAME
-from app.routers import auth_router, artifact_router, beacon_router, analytics_router
+from app.routers import auth_router, artifact_router, beacon_router, analytics_router, language_router
+
+IS_PRODUCTION = os.getenv("APP_ENV", "development").lower() == "production"
+
+
+def parse_origins(value, production: bool) -> list[str]:
+    """CORS_ORIGINS="https://a.vn,https://b.vn". Không đặt: dev mở (web :5173 gọi API :8000), production không mở
+    (web được chính backend phục vụ nên cùng gốc, không cần CORS)."""
+    if value:
+        return [o.strip() for o in value.split(",") if o.strip()]
+    return [] if production else ["*"]
+
+
+def mount_web(app, dist_dir: str) -> bool:
+    """Phục vụ bản build của admin-web (index.html + assets) ở "/" để chỉ cần chạy một tiến trình. Gọi SAU khi đã khai báo
+    mọi route API: route khai báo trước luôn được ưu tiên, đường dẫn /api sai vẫn trả 404 như bình thường."""
+    if not os.path.isfile(os.path.join(dist_dir, "index.html")):
+        return False
+    app.mount("/", StaticFiles(directory=dist_dir, html=True), name="web")
+    return True
+
 
 app = FastAPI(
     title="Smart Heritage API",
@@ -17,7 +37,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=parse_origins(os.getenv("CORS_ORIGINS"), IS_PRODUCTION),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -32,6 +52,13 @@ app.include_router(auth_router.router)
 app.include_router(artifact_router.router)
 app.include_router(beacon_router.router)
 app.include_router(analytics_router.router)
+app.include_router(language_router.router)
+
+
+@app.get("/healthz", tags=["0. System Health (M0)"])
+def healthz():
+    # Không đụng DB: cho Docker/load balancer biết tiến trình còn sống (dùng /api/health-db để kiểm cả SQL Server)
+    return {"status": "ok"}
 
 
 @app.get("/api/health-db", tags=["0. System Health (M0)"])
@@ -51,6 +78,7 @@ def resolve_beacon_artifact(
     major: int = Query(..., description="Mã Major (VD: 1)"),
     minor: int = Query(..., description="Mã Minor (VD: 101)"),
     lang: str = Query("vi", description="Ngôn ngữ: vi hoặc en"),
+    uuid: str | None = Query(None, description="UUID iBeacon (tùy chọn; có thì phải khớp)"),
     db: Session = Depends(get_db)
 ):
     query = text("""
@@ -62,23 +90,32 @@ def resolve_beacon_artifact(
             a.artifact_id,
             a.artifact_code,
             a.zone_name,
-            CASE WHEN :lang = 'en' THEN a.name_en ELSE a.name_vi END AS name,
-            CASE WHEN :lang = 'en' THEN a.summary_en ELSE a.summary_vi END AS summary,
-            CASE WHEN :lang = 'en' THEN a.description_en ELSE a.description_vi END AS description,
+            l.name AS name,
+            l.summary AS summary,
+            l.description AS description,
             a.image_url,
-            CASE WHEN :lang = 'en' THEN a.audio_en_url ELSE a.audio_vi_url END AS audio_url,
+            l.audio_url AS audio_url,
             a.audio_duration_sec,
             a.map_x, a.map_y
         FROM dbo.Beacons b
         INNER JOIN dbo.Artifacts a ON b.artifact_id = a.artifact_id
-        WHERE b.major = :major AND b.minor = :minor 
-          AND b.status IN ('ACTIVE', 'LOW_BATTERY') 
+        LEFT JOIN dbo.fn_LocalizedArtifacts(:lang) l ON l.artifact_id = a.artifact_id
+        WHERE b.major = :major AND b.minor = :minor
+          AND (:uuid IS NULL OR UPPER(b.uuid) = UPPER(:uuid))
+          AND b.status IN ('ACTIVE', 'LOW_BATTERY')
           AND a.status = 'PUBLISHED'
     """)
-    row = db.execute(query, {"major": major, "minor": minor, "lang": lang}).mappings().first()
+    row = db.execute(query, {"major": major, "minor": minor, "lang": lang, "uuid": uuid}).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Không tìm thấy hiện vật gắn với iBeacon này.")
 
     db.execute(text("UPDATE dbo.Beacons SET last_seen_at = SYSDATETIME() WHERE beacon_id = :id"), {"id": row["beacon_id"]})
     db.commit()
     return dict(row)
+
+
+# Web admin build sẵn: đặt WEB_DIST, hoặc tự dùng admin-web/dist khi APP_ENV=production
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_WEB_DIST = os.getenv("WEB_DIST") or (os.path.join(os.path.dirname(_BACKEND_DIR), "admin-web", "dist") if IS_PRODUCTION else None)
+if _WEB_DIST:
+    mount_web(app, _WEB_DIST)

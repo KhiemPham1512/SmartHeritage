@@ -16,6 +16,12 @@ GO
 USE SmartHeritageDB;
 GO
 
+-- Đa phiên bản (Chương 3 - Multiversion): cho phép giao tác chạy mức cô lập SNAPSHOT.
+-- Báo cáo W2 đọc bản đã commit tại thời điểm bắt đầu, không phải chờ giao tác ghi đang giữ khóa X.
+IF (SELECT snapshot_isolation_state FROM sys.databases WHERE name = DB_NAME()) = 0
+    ALTER DATABASE SmartHeritageDB SET ALLOW_SNAPSHOT_ISOLATION ON;
+GO
+
 -- =========================================================================
 -- PHẦN 1: DỌN DẸP ĐỐI TƯỢNG CŨ ĐỂ CHẠY LẠI AN TOÀN (IDEMPOTENT SCRIPT)
 -- =========================================================================
@@ -26,21 +32,46 @@ IF OBJECT_ID('dbo.sp_GetArtifactConsistent_RepeatableRead', 'P') IS NOT NULL DRO
 IF OBJECT_ID('dbo.sp_DashboardSnapshot_Serializable', 'P') IS NOT NULL DROP PROCEDURE dbo.sp_DashboardSnapshot_Serializable;
 IF OBJECT_ID('dbo.sp_GenerateNextArtifactCode', 'P') IS NOT NULL DROP PROCEDURE dbo.sp_GenerateNextArtifactCode;
 IF OBJECT_ID('dbo.sp_AuditBeaconHealth_Cursor', 'P') IS NOT NULL DROP PROCEDURE dbo.sp_AuditBeaconHealth_Cursor;
+IF OBJECT_ID('dbo.sp_ToggleFavorite_UpdLock', 'P') IS NOT NULL DROP PROCEDURE dbo.sp_ToggleFavorite_UpdLock;
 
+IF OBJECT_ID('dbo.fn_LocalizedArtifacts', 'IF') IS NOT NULL DROP FUNCTION dbo.fn_LocalizedArtifacts;
 IF OBJECT_ID('dbo.vw_PublicArtifacts_VI_EN', 'V') IS NOT NULL DROP VIEW dbo.vw_PublicArtifacts_VI_EN;
 IF OBJECT_ID('dbo.vw_BeaconHealthMonitor', 'V') IS NOT NULL DROP VIEW dbo.vw_BeaconHealthMonitor;
 
 IF OBJECT_ID('dbo.Feedbacks', 'U') IS NOT NULL DROP TABLE dbo.Feedbacks;
 IF OBJECT_ID('dbo.VisitLogs', 'U') IS NOT NULL DROP TABLE dbo.VisitLogs;
 IF OBJECT_ID('dbo.Beacons', 'U') IS NOT NULL DROP TABLE dbo.Beacons;
+IF OBJECT_ID('dbo.ArtifactTranslations', 'U') IS NOT NULL DROP TABLE dbo.ArtifactTranslations;
 IF OBJECT_ID('dbo.Artifacts', 'U') IS NOT NULL DROP TABLE dbo.Artifacts;
 IF OBJECT_ID('dbo.Sites', 'U') IS NOT NULL DROP TABLE dbo.Sites;
 IF OBJECT_ID('dbo.Users', 'U') IS NOT NULL DROP TABLE dbo.Users;
+IF OBJECT_ID('dbo.Languages', 'U') IS NOT NULL DROP TABLE dbo.Languages;
 GO
 
 -- =========================================================================
 -- PHẦN 2: ĐỊNH NGHĨA MỨC LUẬN LÝ (DDL - 6 BẢNG CỐT LÕI & RÀNG BUỘC TOÀN VẸN)
 -- =========================================================================
+
+-- 0. BẢNG Languages (Khớp với W8 - Ngôn ngữ hệ thống; W4 - tab ngôn ngữ)
+CREATE TABLE dbo.Languages (
+    lang_code VARCHAR(10) NOT NULL PRIMARY KEY,
+    name_native NVARCHAR(50) NOT NULL,
+    name_vi NVARCHAR(50) NOT NULL,
+    is_enabled BIT NOT NULL DEFAULT 1,
+    is_default BIT NOT NULL DEFAULT 0,
+    sort_order INT NOT NULL DEFAULT 0
+);
+GO
+
+INSERT INTO dbo.Languages (lang_code, name_native, name_vi, is_enabled, is_default, sort_order)
+VALUES
+('vi', N'Tiếng Việt', N'Tiếng Việt', 1, 1, 1),
+('en', N'English', N'Tiếng Anh', 1, 0, 2),
+('ko', N'한국어', N'Tiếng Hàn', 1, 0, 3),
+('fr', N'Français', N'Tiếng Pháp', 0, 0, 4),
+('ja', N'日本語', N'Tiếng Nhật', 0, 0, 5),
+('zh', N'中文', N'Tiếng Trung', 0, 0, 6);
+GO
 
 -- 1. BẢNG Users (Khớp với W1, W8 và Mobile 2, 3, 10)
 CREATE TABLE dbo.Users (
@@ -52,7 +83,7 @@ CREATE TABLE dbo.Users (
     role VARCHAR(30) NOT NULL DEFAULT 'VISITOR'
         CONSTRAINT CK_Users_Role CHECK (role IN ('ADMIN', 'CONTENT_MANAGER', 'VISITOR')),
     preferred_lang VARCHAR(10) NOT NULL DEFAULT 'vi'
-        CONSTRAINT CK_Users_Lang CHECK (preferred_lang IN ('vi', 'en', 'ko', 'ja', 'zh')),
+        CONSTRAINT FK_Users_Languages FOREIGN KEY REFERENCES dbo.Languages(lang_code),
     auto_beacon_notify BIT NOT NULL DEFAULT 1,
     is_active BIT NOT NULL DEFAULT 1,
     created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()
@@ -102,11 +133,27 @@ CREATE TABLE dbo.Artifacts (
 );
 GO
 
+-- 3b. BẢNG ArtifactTranslations (bản dịch ngoài VI/EN; VI/EN nằm ở các cột _vi/_en của Artifacts)
+CREATE TABLE dbo.ArtifactTranslations (
+    artifact_id INT NOT NULL,
+    lang_code VARCHAR(10) NOT NULL,
+    name NVARCHAR(255) NOT NULL,
+    summary NVARCHAR(500) NOT NULL,
+    description NVARCHAR(MAX) NOT NULL,
+    audio_url VARCHAR(500) NULL,
+    updated_at DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    CONSTRAINT PK_ArtifactTranslations PRIMARY KEY (artifact_id, lang_code),
+    CONSTRAINT FK_ArtTrans_Artifacts FOREIGN KEY (artifact_id) REFERENCES dbo.Artifacts(artifact_id) ON DELETE CASCADE,
+    CONSTRAINT FK_ArtTrans_Languages FOREIGN KEY (lang_code) REFERENCES dbo.Languages(lang_code),
+    CONSTRAINT CK_ArtTrans_NotViEn CHECK (lang_code NOT IN ('vi', 'en'))
+);
+GO
+
 -- 4. BẢNG Beacons (Khớp với W5, W6 và Mobile 4, 5)
 CREATE TABLE dbo.Beacons (
     beacon_id INT IDENTITY(1,1) PRIMARY KEY,
     beacon_code VARCHAR(50) NOT NULL UNIQUE,
-    artifact_id INT NULL UNIQUE,
+    artifact_id INT NULL,  -- 1 hiện vật tối đa 1 beacon: xem UX_Beacons_Artifact bên dưới
     zone_name NVARCHAR(150) NULL DEFAULT N'Tầng 1 - Phòng Đông Sơn',
     uuid VARCHAR(36) NOT NULL DEFAULT 'FDA50693-A4E2-4FB1-AFCF-C6EB07647825',
     major INT NOT NULL DEFAULT 1
@@ -127,6 +174,11 @@ CREATE TABLE dbo.Beacons (
     CONSTRAINT UQ_Beacon_Signal UNIQUE (uuid, major, minor),
     CONSTRAINT FK_Beacons_Artifacts FOREIGN KEY (artifact_id) REFERENCES dbo.Artifacts(artifact_id) ON DELETE SET NULL
 );
+GO
+
+-- UNIQUE thường coi mọi NULL là trùng nhau → chỉ được 1 beacon "chưa gắn hiện vật".
+-- Chỉ mục UNIQUE CÓ LỌC chỉ xét dòng đã gắn: vẫn giữ quan hệ 1–1 nhưng nhập kho được nhiều beacon.
+CREATE UNIQUE NONCLUSTERED INDEX UX_Beacons_Artifact ON dbo.Beacons(artifact_id) WHERE artifact_id IS NOT NULL;
 GO
 
 -- 5. BẢNG VisitLogs (Khớp với W2 và Mobile 9 - Yêu thích & Lịch sử)
@@ -156,6 +208,7 @@ CREATE TABLE dbo.Feedbacks (
         CONSTRAINT CK_Feedbacks_Rating CHECK (rating BETWEEN 1 AND 5),
     comment NVARCHAR(1000) NULL,
     is_visible BIT NOT NULL DEFAULT 1,
+    hide_reason NVARCHAR(200) NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
     CONSTRAINT FK_Feedbacks_Users FOREIGN KEY (user_id) REFERENCES dbo.Users(user_id) ON DELETE SET NULL,
     CONSTRAINT FK_Feedbacks_Artifacts FOREIGN KEY (artifact_id) REFERENCES dbo.Artifacts(artifact_id) ON DELETE CASCADE
@@ -168,6 +221,11 @@ GO
 CREATE NONCLUSTERED INDEX IX_Beacons_Major_Minor ON dbo.Beacons(major, minor) INCLUDE (artifact_id, status, trigger_distance);
 CREATE NONCLUSTERED INDEX IX_VisitLogs_Artifact_Date ON dbo.VisitLogs(artifact_id, visited_at) INCLUDE (duration_seconds, lang_used, is_favorite);
 CREATE NONCLUSTERED INDEX IX_Feedbacks_Artifact_Visible ON dbo.Feedbacks(artifact_id, is_visible) INCLUDE (rating);
+-- Dashboard W2 lọc VisitLogs theo khoảng ngày (visited_at >= ... AND visited_at < ...) → Index Seek thay vì quét bảng
+CREATE NONCLUSTERED INDEX IX_VisitLogs_VisitedAt ON dbo.VisitLogs(visited_at) INCLUDE (duration_seconds, lang_used);
+-- Mobile Màn 9 (Yêu thích & Lịch sử) và nút tim: lọc theo tài khoản HOẶC theo máy khách vãng lai, mới nhất trước
+CREATE NONCLUSTERED INDEX IX_VisitLogs_User_Date ON dbo.VisitLogs(user_id, visited_at) INCLUDE (artifact_id, is_favorite, duration_seconds);
+CREATE NONCLUSTERED INDEX IX_VisitLogs_Device_Date ON dbo.VisitLogs(device_id, visited_at) INCLUDE (artifact_id, is_favorite, duration_seconds);
 GO
 
 -- =========================================================================
@@ -197,6 +255,23 @@ SELECT
 FROM dbo.Artifacts a
 LEFT JOIN dbo.Beacons b ON a.artifact_id = b.artifact_id
 WHERE a.status = 'PUBLISHED';
+GO
+
+-- Hàm bảng nội tuyến (Inline TVF): nội dung hiện vật theo ngôn ngữ, chưa dịch thì lùi về tiếng Anh.
+-- API dùng chung: LEFT JOIN dbo.fn_LocalizedArtifacts(:lang) l ON l.artifact_id = a.artifact_id
+CREATE FUNCTION dbo.fn_LocalizedArtifacts (@lang VARCHAR(10))
+RETURNS TABLE
+AS
+RETURN
+    SELECT
+        a.artifact_id,
+        name = CASE WHEN @lang = 'vi' THEN a.name_vi WHEN @lang = 'en' THEN a.name_en ELSE COALESCE(t.name, a.name_en) END,
+        summary = CASE WHEN @lang = 'vi' THEN a.summary_vi WHEN @lang = 'en' THEN a.summary_en ELSE COALESCE(t.summary, a.summary_en) END,
+        description = CASE WHEN @lang = 'vi' THEN a.description_vi WHEN @lang = 'en' THEN a.description_en ELSE COALESCE(t.description, a.description_en) END,
+        audio_url = CASE WHEN @lang = 'vi' THEN a.audio_vi_url WHEN @lang = 'en' THEN a.audio_en_url ELSE COALESCE(t.audio_url, a.audio_en_url) END,
+        is_translated = CASE WHEN @lang IN ('vi', 'en') OR t.artifact_id IS NOT NULL THEN 1 ELSE 0 END
+    FROM dbo.Artifacts a
+    LEFT JOIN dbo.ArtifactTranslations t ON t.artifact_id = a.artifact_id AND t.lang_code = @lang;
 GO
 
 -- View giám sát sức khỏe iBeacon sử dụng cấu trúc rẽ nhánh CASE...WHEN (Chương 1 T-SQL)
@@ -456,18 +531,66 @@ BEGIN
 END
 GO
 
+-- 5.8. Nút tim (Mobile Màn 6, 9): chống MẤT CẬP NHẬT và BÓNG MA cùng lúc
+-- Lỗi cũ: "đọc xem đã có dòng chưa" rồi mới INSERT/UPDATE ở mức READ COMMITTED → 2 lần bấm đồng thời
+-- cùng thấy "chưa có" và cùng INSERT (bóng ma), hoặc cùng đọc is_favorite = 0 rồi cùng ghi 1 (mất cập nhật).
+-- UPDLOCK: khóa cập nhật U không tương thích với U → giao tác thứ 2 phải chờ ngay từ lúc đọc (không deadlock).
+-- HOLDLOCK (= SERIALIZABLE cho riêng câu này): khóa cả KHOẢNG khóa chỉ mục → chặn INSERT dòng "ma" cho tới khi COMMIT.
+CREATE PROCEDURE dbo.sp_ToggleFavorite_UpdLock
+    @artifact_id INT,
+    @user_id INT = NULL,
+    @device_id VARCHAR(100) = NULL,
+    @is_favorite BIT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON; -- lỗi giữa chừng → hủy toàn bộ giao tác (Atomicity)
+    DECLARE @log_id INT, @current BIT;
+
+    BEGIN TRAN;
+    -- Tách 2 nhánh IF thay vì "(@user_id IS NULL OR ...)" để điều kiện SARGable → Index Seek trên đúng chỉ mục
+    IF @user_id IS NOT NULL
+        SELECT TOP 1 @log_id = log_id, @current = is_favorite
+        FROM dbo.VisitLogs WITH (UPDLOCK, HOLDLOCK)
+        WHERE user_id = @user_id AND artifact_id = @artifact_id
+        ORDER BY visited_at DESC;
+    ELSE
+        SELECT TOP 1 @log_id = log_id, @current = is_favorite
+        FROM dbo.VisitLogs WITH (UPDLOCK, HOLDLOCK)
+        WHERE device_id = @device_id AND artifact_id = @artifact_id
+        ORDER BY visited_at DESC;
+
+    IF @log_id IS NULL
+    BEGIN
+        INSERT INTO dbo.VisitLogs (user_id, device_id, artifact_id, lang_used, duration_seconds, is_favorite)
+        VALUES (@user_id, @device_id, @artifact_id, 'vi', 30, 1);
+        SET @is_favorite = 1;
+    END
+    ELSE
+    BEGIN
+        SET @is_favorite = CASE WHEN @current = 1 THEN 0 ELSE 1 END;
+        UPDATE dbo.VisitLogs SET is_favorite = @is_favorite WHERE log_id = @log_id;
+    END
+
+    COMMIT TRAN;
+END
+GO
+
 -- =========================================================================
 -- PHẦN 6: NẠP DỮ LIỆU MẪU TRONG GIAO TÁC AN TOÀN (SEED DATA TRANSACTION)
 -- =========================================================================
 BEGIN TRAN;
 
+-- Mật khẩu mẫu 123456 đã băm PBKDF2-SHA256 (app/auth.py hash_password); dùng chung một hash cho 5 tài khoản demo
+DECLARE @seed_pwd VARCHAR(255) = 'pbkdf2_sha256$200000$921c73a6f7273c2e54e934bbb0449a53$86d690b4a1a4e727f9aa52cff0a75c6a26a7beafb4a0335d1997726166076da8';
+
 INSERT INTO dbo.Users (email, password_hash, full_name, role, preferred_lang, is_active)
 VALUES 
-('ngocanh@smartheritage.vn', '123456', N'Ngọc Anh (Admin)', 'ADMIN', 'vi', 1),
-('minhduc@smartheritage.vn', '123456', N'Trần Minh Đức', 'CONTENT_MANAGER', 'vi', 1),
-('lethuha@smartheritage.vn', '123456', N'Lê Thu Hà', 'CONTENT_MANAGER', 'en', 1),
-('nguyenvana@email.com', '123456', N'Nguyễn Văn A', 'VISITOR', 'vi', 1),
-('john.davis@gmail.com', '123456', N'John Davis', 'VISITOR', 'en', 1);
+('ngocanh@smartheritage.vn', @seed_pwd, N'Ngọc Anh (Admin)', 'ADMIN', 'vi', 1),
+('minhduc@smartheritage.vn', @seed_pwd, N'Trần Minh Đức', 'CONTENT_MANAGER', 'vi', 1),
+('lethuha@smartheritage.vn', @seed_pwd, N'Lê Thu Hà', 'CONTENT_MANAGER', 'en', 1),
+('nguyenvana@email.com', @seed_pwd, N'Nguyễn Văn A', 'VISITOR', 'vi', 1),
+('john.davis@gmail.com', @seed_pwd, N'John Davis', 'VISITOR', 'en', 1);
 
 INSERT INTO dbo.Sites (name_vi, name_en, description_vi, description_en, address, floor_name, map_image_url)
 VALUES (
@@ -489,7 +612,7 @@ VALUES
  N'Ngoc Lu Bronze Drum — The pinnacle of ancient Dong Son bronze casting culture.',
  N'Trống đồng Ngọc Lũ là một trong những chiếc trống đồng cổ nhất và đẹp nhất thuộc nền văn hóa Đông Sơn (niên đại khoảng 2.500 năm trước). Mặt trống đúc nổi ngôi sao 14 cánh cùng các họa tiết chim Lạc và cảnh sinh hoạt của cư dân Việt cổ.',
  N'The Ngoc Lu Bronze Drum is the most iconic artifact of the Dong Son culture (dating back 2,500 years). Its tympanum features a 14-pointed star surrounded by Lac birds and scenes of ancient communal life.',
- '/static/images/hv_001.jpg', '/static/audio/ngoc-lu-thuyet-minh-vi.mp3', '/static/audio/ngoc-lu-thuyet-minh-en.mp3', 225, 'VI,EN,KO,JA', 340, 215, 'PUBLISHED'),
+ '/static/images/hv_001.jpg', '/static/audio/ngoc-lu-thuyet-minh-vi.mp3', '/static/audio/ngoc-lu-thuyet-minh-en.mp3', 225, 'VI,EN,KO', 340, 215, 'PUBLISHED'),
 
 (1, 'HV-002', N'Phòng Gốm Cổ - Tầng 1',
  N'Bình gốm Chu Đậu', N'Chu Dau Ceramic Vase',
@@ -505,7 +628,7 @@ VALUES
  N'Sandstone relief of an Apsara celestial dancer from the Champa Kingdom.',
  N'Tượng vũ nữ Apsara thuộc phong cách nghệ thuật Trà Kiệu (thế kỷ X), thể hiện đường nét uyển chuyển và nghệ thuật chạm khắc đá sa thạch đỉnh cao của vương quốc Chăm Pa.',
  N'Carved in the 10th-century Tra Kieu style, this sandstone Apsara dancer embodies the grace and sculptural mastery of the Champa civilization.',
- '/static/images/hv_003.jpg', '/static/audio/apsara-vi.mp3', '/static/audio/apsara-en.mp3', 195, 'VI,EN,JA', 280, 420, 'PUBLISHED'),
+ '/static/images/hv_003.jpg', '/static/audio/apsara-vi.mp3', '/static/audio/apsara-en.mp3', 195, 'VI,EN', 280, 420, 'PUBLISHED'),
 
 (1, 'HV-004', N'Khu trưng bày Đông Sơn - Tầng 1',
  N'Thạp đồng Đào Thịnh', N'Dao Thinh Bronze Jar',
@@ -521,7 +644,11 @@ VALUES
  N'Imperial golden seal symbolizing the supreme authority of the Nguyen Emperors.',
  N'Chiếc ấn vàng đúc dưới triều vua Minh Mạng năm 1823 với núm ấn hình rồng uốn lượn, được sử dụng trong các đại lễ và văn kiện trọng đại của triều đình Huế.',
  N'Cast in 1823 during Emperor Minh Mang reign, this dragon-knobbed golden seal was used for the most solemn imperial decrees of the Hue Court.',
- '/static/images/hv_005.jpg', '/static/audio/an-vang-vi.mp3', '/static/audio/an-vang-en.mp3', 240, 'VI,EN,KO', 610, 450, 'PUBLISHED');
+ '/static/images/hv_005.jpg', '/static/audio/an-vang-vi.mp3', '/static/audio/an-vang-en.mp3', 240, 'VI,EN', 610, 450, 'PUBLISHED');
+
+-- Bản dịch tiếng Hàn mẫu cho HV-001 (khớp translated_langs 'VI,EN,KO')
+INSERT INTO dbo.ArtifactTranslations (artifact_id, lang_code, name, summary, description, audio_url)
+VALUES (1, 'ko', N'응옥루 청동북', N'응옥루 청동북 — 2,500여 년 전 동선 문화의 정수.', N'응옥루 청동북은 약 2,500년 전 동선 문화를 대표하는 가장 오래되고 아름다운 청동북 중 하나입니다. 북면 중앙에는 14개의 빛살을 가진 별이 있고, 락새와 고대 베트남인의 생활 모습이 새겨져 있습니다.', NULL);
 
 INSERT INTO dbo.Beacons (beacon_code, artifact_id, zone_name, uuid, major, minor, trigger_distance, battery_level, map_x, map_y, status)
 VALUES
